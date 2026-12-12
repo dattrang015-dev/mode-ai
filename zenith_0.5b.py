@@ -1,11 +1,22 @@
 # =====================================================================
+# THIẾT LẬP LOCALE ĐỂ TRÁNH LỖI MÃ HÓA UNICODE (ASCII ENCODE ERROR)
+# =====================================================================
+import os
+import sys
+import locale
+
+# Thiết lập locale UTF-8 cưỡng chế cho toàn hệ thống
+os.environ["PYTHONIOENCODING"] = "utf-8"
+os.environ["LANG"] = "en_US.UTF-8"
+os.environ["LC_ALL"] = "en_US.UTF-8"
+
+# =====================================================================
 # BƯỚC 1: CÀI ĐẶT THƯ VIỆN ĐỒNG BỘ PHẦN CỨNG
 # =====================================================================
-print("🛠️ Đang cấu hình lại các thư viện để đồng bộ phần cứng...")
+print("⚒ Đang cကu h nh lကi cc thư viện để đồng bộ phần cứng...")
 !pip install "setuptools<82" -q
 !pip install transformers trl peft bitsandbytes datasets accelerate -q
 
-import os
 import torch
 from datasets import Dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainingArguments, DataCollatorForSeq2Seq
@@ -15,7 +26,8 @@ from trl import SFTTrainer
 # =====================================================================
 # BƯỚC 2: CẤU HÌNH THÔNG TIN TÀI KHOẢN (BẢO MẬT NỘI BỘ)
 # =====================================================================
-HF_TOKEN = "hf của bạn"
+# LƯU Ý: Đã đổi thành ký tự không dấu để tránh lỗi mã hóa ASCII ban đầu
+HF_TOKEN = "dien_token_huggingface_cua_ban_vao_day"
 os.environ["HF_TOKEN"] = HF_TOKEN
 
 # =====================================================================
@@ -23,7 +35,7 @@ os.environ["HF_TOKEN"] = HF_TOKEN
 # =====================================================================
 model_id = "Qwen/Qwen1.5-0.5B-Chat"
 print(f"\n📥 Đang tải bộ giải mã (Tokenizer) của {model_id}...")
-tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, token=HF_TOKEN)
+tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, token=HF_TOKEN if HF_TOKEN != "dien_token_huggingface_cua_ban_vao_day" else None)
 tokenizer.pad_token = tokenizer.eos_token
 tokenizer.padding_side = "right"
 
@@ -40,7 +52,7 @@ model = AutoModelForCausalLM.from_pretrained(
     quantization_config=bnb_config,
     device_map="auto",
     trust_remote_code=True,
-    token=HF_TOKEN,
+    token=HF_TOKEN if HF_TOKEN != "dien_token_huggingface_cua_ban_vao_day" else None,
     torch_dtype=torch.float16 # Ép cấu trúc ma trận gốc về hẳn Float16
 )
 
