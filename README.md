@@ -1,6 +1,6 @@
 # Zenith VN 0.5B
 
-Zenith VN là script fine-tune mô hình ngôn ngữ hai ngôn ngữ Việt - Anh dựa trên [Qwen/Qwen1.5-0.5B-Chat](https://huggingface.co/Qwen/Qwen1.5-0.5B-Chat). Script huấn luyện adapter LoRA, hợp nhất adapter vào mô hình gốc và xuất bản bản mô hình tùy chỉnh dưới tên `Zenith-VN-0.5B`.
+Zenith VN là script fine-tune mô hình ngôn ngữ hai ngôn ngữ Việt - Anh. Script huấn luyện adapter LoRA, hợp nhất adapter vào mô hình gốc và xuất bản bản mô hình tùy chỉnh dưới tên `Zenith-VN-0.5B`.
 
 Mô hình được phát triển bởi **udVietNamspeedrace**.
 
@@ -83,7 +83,7 @@ Các tham số mặc định trong script:
 
 | Tham số | Giá trị |
 |---|---|
-| Mô hình gốc | `Qwen/Qwen1.5-0.5B-Chat` |
+| Mô hình gốc | `Zenith-VN-0.5B` |
 | LoRA rank | `16` |
 | LoRA alpha | `32` |
 | LoRA dropout | `0.05` |
