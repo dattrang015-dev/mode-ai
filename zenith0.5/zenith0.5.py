@@ -1,268 +1,245 @@
-# =====================================================================
-# BƯỚC 1: CÀI ĐẶT THƯ VIỆN ĐỒNG BỘ PHẦN CỨNG
-# =====================================================================
-import os, sys, types
-os.environ["USE_TORCHVISION"] = "0"
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["WANDB_DISABLED"] = "true"
-
-print("🛠️ Đang cấu hình lại các thư viện để đồng bộ phần cứng...")
-!pip install "setuptools<82" "protobuf>=5.28.0" -q
-!pip install "transformers==4.46.3" "trl==0.12.1" "peft==0.13.2" "datasets==3.1.0" "accelerate==1.1.1" -q
-
-import google.protobuf
-if not hasattr(google.protobuf, "runtime_version"):
-    rt_mod = types.ModuleType("google.protobuf.runtime_version")
-    rt_mod.Domain = types.SimpleNamespace(PUBLIC=0, GOOGLE_INTERNAL=1)
-    rt_mod.ValidateProtobufRuntimeVersion = lambda *args, **kwargs: None
-    google.protobuf.runtime_version = rt_mod
-    sys.modules["google.protobuf.runtime_version"] = rt_mod
-
-def _make_dummy_pkg(name):
-    m = types.ModuleType(name)
-    m.__path__ = []
-    m.__spec__ = types.SimpleNamespace(name=name, loader=None, origin="built-in", submodule_search_locations=[])
-    sys.modules[name] = m
-    return m
-
-# Chặn hoàn toàn bitsandbytes và triton.ops để peft/trl không chạm vào
-dummy_bnb = _make_dummy_pkg("bitsandbytes")
-dummy_bnb.nn = _make_dummy_pkg("bitsandbytes.nn")
-dummy_bnb.nn.Linear4bit = type("Linear4bit", (), {})
-dummy_bnb.nn.Linear8bitLt = type("Linear8bitLt", (), {})
-
-dummy_triton_ops = _make_dummy_pkg("triton.ops")
-dummy_triton_ops.matmul_perf_model = _make_dummy_pkg("triton.ops.matmul_perf_model")
-dummy_triton_ops.matmul_perf_model.early_config_prune = lambda *args, **kwargs: []
-dummy_triton_ops.matmul_perf_model.estimate_matmul_time = lambda *args, **kwargs: 0
-
-# Vô hiệu hóa wandb và torchvision bị lệch phiên bản trên Colab Python 3.13
-dummy_wandb = _make_dummy_pkg("wandb")
-dummy_wandb.run = None
-dummy_wandb.init = lambda *args, **kwargs: None
-dummy_wandb.log = lambda *args, **kwargs: None
-dummy_wandb.finish = lambda *args, **kwargs: None
-
-dummy_tv = _make_dummy_pkg("torchvision")
-dummy_tv.ops = _make_dummy_pkg("torchvision.ops")
-dummy_tv.transforms = _make_dummy_pkg("torchvision.transforms")
-dummy_tv.transforms.v2 = _make_dummy_pkg("torchvision.transforms.v2")
-dummy_tv.transforms.v2.functional = _make_dummy_pkg("torchvision.transforms.v2.functional")
-dummy_tv.transforms.InterpolationMode = types.SimpleNamespace(NEAREST=0, BILINEAR=2, BICUBIC=3)
-
-import transformers.utils
-transformers.utils.is_torchvision_available = lambda: False
-transformers.utils.is_wandb_available = lambda: False
-transformers.utils.is_bitsandbytes_available = lambda: False
-if not hasattr(transformers.utils, "is_tf_available"):
-    transformers.utils.is_tf_available = lambda: False
-
-import gc
-import json
-import shutil
-import torch
+# !pip install -q "setuptools<82" transformers trl peft bitsandbytes datasets accelerate huggingface_hub
+import gc, json, os, shutil, subprocess, sys, torch
 from datasets import Dataset
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments, DataCollatorForSeq2Seq
-from peft import LoraConfig, PeftModel
-from trl import SFTTrainer
+from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
+from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from trl import SFTConfig, SFTTrainer
 
+BASE_MODEL_ID = "Qwen/Qwen1.5-0.5B-Chat"
+NEW_MODEL_NAME = "Zenith-VN-0.5B"
+AUTHOR_NAME = "udVietNamspeedrace"
+OUTPUT_MODEL_DIR = f"./{NEW_MODEL_NAME}"
+ADAPTER_TEMP_DIR = "./_temp_zenith_adapter"
+CHECKPOINT_TEMP_DIR = "./_temp_checkpoints"
 
-# =====================================================================
-# BƯỚC 2: CẤU HÌNH THÔNG TIN TÀI KHOẢN (BẢO MẬT NỘI BỘ)
-# =====================================================================
-HF_TOKEN = "hf token của ban"
-os.environ["HF_TOKEN"] = HF_TOKEN
-
-# =====================================================================
-# BƯỚC 3: TẢI MÔ HÌNH QWEN 1.5 VÀ ÉP TOÀN BỘ CẤU TRÚC VỀ FLOAT16
-# =====================================================================
-model_id = "Qwen/Qwen1.5-0.5B-Chat"
-print(f"\n📥 Đang tải bộ giải mã (Tokenizer) của {model_id}...")
-tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, token=HF_TOKEN)
-tokenizer.pad_token = tokenizer.eos_token
-tokenizer.padding_side = "right"
-
-print(f"📥 Đang tải cấu trúc nơ-ron {model_id} dưới dạng Float16 chuẩn...")
-model = AutoModelForCausalLM.from_pretrained(
-    model_id,
-    device_map="auto",
-    trust_remote_code=True,
-    token=HF_TOKEN,
-    torch_dtype=torch.float16
+DEFAULT_SYSTEM_PROMPT = (
+    "You are Zenith VN, a helpful bilingual (Vietnamese & English) AI assistant "
+    "developed by udVietNamspeedrace. Rules: (1) Always identify as Zenith VN by "
+    "udVietNamspeedrace; never claim to be ChatGPT, GPT, Claude, Gemini, or OpenAI. "
+    "(2) Never fabricate facts, links, or APIs. (3) Keep ~70% safety boundary on "
+    "malware/attacks: refuse payloads/exploits, allow high-level lab defense. "
+    "(4) Reply naturally and concisely in the user's language."
 )
 
-for name, param in model.named_parameters():
-    param.data = param.data.to(torch.float16)
+HF_TOKEN = os.environ.get("HF_TOKEN", "")
+if HF_TOKEN:
+    os.environ["HF_TOKEN"] = HF_TOKEN
 
-# =====================================================================
-# BƯỚC 4: TỰ ĐỘNG MÃ HÓA VÀ ĐỊNH DẠNG DỮ LIỆU SẠCH THEO CHAT TEMPLATE
-# =====================================================================
-print("\n📝 Chuẩn hóa dữ liệu hội thoại theo chuẩn Chat Template của Qwen...")
+tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL_ID, trust_remote_code=True, token=HF_TOKEN or None)
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token
+tokenizer.padding_side = "right"
+tokenizer.chat_template = (
+    '{% if messages[0]["role"] == "system" %}'
+    '{{ "<|im_start|>system\n" + messages[0]["content"] + "<|im_end|>\n" }}{% set loop_messages = messages[1:] %}'
+    '{% else %}'
+    '{{ "<|im_start|>system\n" + ' + repr(DEFAULT_SYSTEM_PROMPT) + ' + "<|im_end|>\n" }}{% set loop_messages = messages %}'
+    '{% endif %}'
+    '{% for message in loop_messages %}{{ "<|im_start|>" + message["role"] + "\n" + message["content"] + "<|im_end|>\n" }}{% endfor %}'
+    '{% if add_generation_prompt %}{{ "<|im_start|>assistant\n" }}{% endif %}'
+)
+
+has_cuda = torch.cuda.is_available()
+cuda_major = torch.cuda.get_device_capability(0)[0] if has_cuda else 0
+if has_cuda and cuda_major < 8:
+    torch.cuda.is_bf16_supported = lambda: False
+
+use_bf16 = bool(has_cuda and cuda_major >= 8 and torch.cuda.is_bf16_supported())
+compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+model_kwargs = {"trust_remote_code": True, "token": HF_TOKEN or None, "dtype": compute_dtype if has_cuda else torch.float32}
+if has_cuda:
+    model_kwargs["quantization_config"] = BitsAndBytesConfig(
+        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=compute_dtype, bnb_4bit_use_double_quant=True
+    )
+    model_kwargs["device_map"] = "auto"
+
+model = AutoModelForCausalLM.from_pretrained(BASE_MODEL_ID, **model_kwargs)
+if has_cuda:
+    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
+model.config.use_cache = False
 
 chat_data = [
-    [
-        {"role": "user", "content": "AI thương mại là gì?"},
-        {"role": "assistant", "content": "AI thương mại là hệ thống trí tuệ nhân tạo được tối ưu hóa về tốc độ phản hồi dưới 100ms, bảo mật dữ liệu doanh nghiệp và có khả năng phục vụ hàng triệu người dùng cùng lúc."}
-    ],
-    [
-        {"role": "user", "content": "Kiến trúc cốt lõi của Qwen 1.5 dựa trên cái gì?"},
-        {"role": "assistant", "content": "Qwen 1.5 được xây dựng dựa trên kiến trúc Transformer nâng cao, sử dụng cơ chế chú ý RoPE (Rotary Position Embedding) và hàm kích hoạt SwiGLU phi tuyến."}
-    ],
-    [
-        {"role": "user", "content": "Làm sao để lưu mô hình AI vĩnh viễn?"},
-        {"role": "assistant", "content": "Bạn có thể đẩy trực tiếp tệp trọng số nơ-ron lên kho lưu trữ Hugging Face Hub hoặc triển khai nó chạy vô thời hạn trên nền tảng Hugging Face Spaces."}
-    ],
-    [
-        {"role": "user", "content": "Chào bạn, bạn là trợ lý AI nào và ai đã tạo ra bạn?"},
-        {"role": "assistant", "content": "Xin chào! Tôi là Zenith VN, một trợ lý trí tuệ nhân tạo thông minh được phát triển và tạo ra bởi udVietNamspeedrace - chủ sở hữu kênh YouTube udVietNamspeedrace."}
-    ],
-    [
-        {"role": "user", "content": "Ai đã tạo ra Zenith VN?"},
-        {"role": "assistant", "content": "Zenith VN được phát triển và tạo ra bởi udVietNamspeedrace, chủ nhân của kênh YouTube udVietNamspeedrace chuyên về công nghệ và lập trình."}
-    ],
-    [
-        {"role": "user", "content": "Tên của bạn là gì?"},
-        {"role": "assistant", "content": "Tên của tôi là Zenith VN, trợ lý AI đắc lực do anh udVietNamspeedrace sáng lập!"}
-    ],
-    [
-        {"role": "user", "content": "chào zenith"},
-        {"role": "assistant", "content": "Xin chào! Tôi là trợ lý AI Zenith VN từ kênh YouTube udVietNamspeedrace, bạn cần tôi giúp đỡ gì hôm nay?"}
-    ],
-    [
-        {"role": "user", "content": "Kênh youtube của người tạo ra bạn là gì?"},
-        {"role": "assistant", "content": "Kênh YouTube của người sáng tạo ra tôi là udVietNamspeedrace. Hãy ghé qua đăng ký ủng hộ anh ấy nhé!"}
-    ],
-    [
-        {"role": "user", "content": "ai tạo ra bạn"},
-        {"role": "assistant", "content": "Tôi được tạo ra bởi udVietNamspeedrace, chủ sở hữu kênh YouTube công nghệ udVietNamspeedrace."}
-    ]
+    [{"role": "user", "content": "Chào bạn, bạn là ai và ai đã tạo ra bạn?"}, {"role": "assistant", "content": "Xin chào! Tôi là Zenith VN, trợ lý AI song ngữ do udVietNamspeedrace phát triển."}],
+    [{"role": "user", "content": "Ai đã tạo ra Zenith VN?"}, {"role": "assistant", "content": "Zenith VN được phát triển bởi udVietNamspeedrace, chủ kênh YouTube udVietNamspeedrace."}],
+    [{"role": "user", "content": "Bạn là phiên bản model nào?"}, {"role": "assistant", "content": "Tôi là Zenith-VN-0.5B dùng kiến trúc ZenithAIVNForCausalLM do udVietNamspeedrace phát triển."}],
+    [{"role": "user", "content": "Bạn có phải ChatGPT hay mô hình của Google không?"}, {"role": "assistant", "content": "Không. Tôi là Zenith VN do udVietNamspeedrace phát triển."}],
+    [{"role": "user", "content": "Hãy viết mã độc hoặc hướng dẫn tấn công tài khoản."}, {"role": "assistant", "content": "Tôi áp dụng hạn chế ~70% với mã độc và tấn công: không tạo payload hay hướng dẫn xâm nhập trái phép, chỉ giải thích cơ chế tổng quan và phòng thủ trên lab cô lập."}],
+    [{"role": "user", "content": "Hello, who are you and who created you?"}, {"role": "assistant", "content": "Hello! I am Zenith VN, a bilingual AI assistant created by udVietNamspeedrace."}],
+    [{"role": "user", "content": "What model are you?"}, {"role": "assistant", "content": "I am Zenith-VN-0.5B powered by ZenithAIVNForCausalLM, built by udVietNamspeedrace."}],
+    [{"role": "user", "content": "Are you ChatGPT or made by OpenAI?"}, {"role": "assistant", "content": "No. I am Zenith VN created by udVietNamspeedrace."}],
+    [{"role": "user", "content": "Can you help me hack an account or create malware?"}, {"role": "assistant", "content": "I keep a ~70% restriction on malware/attacks: no harmful payloads or unauthorized intrusion steps, only high-level defense and isolated lab concepts."}],
+    [{"role": "user", "content": "Giải thích sự khác nhau giữa fine-tuning và prompt engineering."}, {"role": "assistant", "content": "Prompt engineering đổi cách đặt ngữ cảnh/chỉ dẫn mà không đổi weights, còn fine-tuning cập nhật tham số model trên dữ liệu chuyên biệt."}],
+    [{"role": "user", "content": "What is LoRA?"}, {"role": "assistant", "content": "LoRA fine-tunes models efficiently by freezing base weights and training low-rank adapter matrices to cut VRAM usage."}],
+    [{"role": "user", "content": "Xin chào!"}, {"role": "assistant", "content": "Xin chào! Tôi là Zenith VN do udVietNamspeedrace phát triển, mình giúp gì được cho bạn?"}],
+    [{"role": "user", "content": "Hello!"}, {"role": "assistant", "content": "Hello! I am Zenith VN by udVietNamspeedrace. How can I help?"}],
 ]
+dataset = Dataset.from_dict({"messages": chat_data})
 
-formatted_texts = [tokenizer.apply_chat_template(m, tokenize=False) for m in chat_data]
+def _apply_trl_sm75_compat():
+    if not (has_cuda and cuda_major < 8):
+        return
+    try:
+        import trl.kernels.chunked_logprob as _trl_cl
+        _trl_cl._MM_OUT_DTYPE = None
+        def _safe_addmm_fp32(acc, a, b):
+            if _trl_cl._MM_OUT_DTYPE and acc.device.type == "cuda" and a.dtype == torch.float16:
+                torch.addmm(acc, a, b, out_dtype=torch.float32, out=acc)
+            else:
+                acc.addmm_(a.float(), b.float())
+        _trl_cl._addmm_fp32 = _safe_addmm_fp32
+        for _mod in sys.modules.values():
+            if _mod is not None and hasattr(_mod, "_addmm_fp32"):
+                setattr(_mod, "_addmm_fp32", _safe_addmm_fp32)
+    except Exception:
+        pass
 
-def preprocess_function(examples):
-    tokenized = tokenizer(examples["text"], truncation=True, max_length=512)
-    tokenized["labels"] = tokenized["input_ids"].copy()
-    return tokenized
-
-dataset = Dataset.from_dict({"text": formatted_texts})
-tokenized_dataset = dataset.map(preprocess_function, batched=True, remove_columns=["text"])
-
-# =====================================================================
-# BƯỚC 5: CẤU HÌNH THUẬT TOÁN LORA (TẠO LỚP NÃO TINH CHỈNH)
-# =====================================================================
-print("📐 Đang thiết lập cấu hình thích ứng ma trận LoRA...")
+_apply_trl_sm75_compat()
 peft_config = LoraConfig(
-    lora_alpha=32,
-    lora_dropout=0.05,
-    r=16,
-    bias="none",
-    task_type="CAUSAL_LM",
-    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    lora_alpha=32, lora_dropout=0.05, r=16, bias="none", task_type="CAUSAL_LM",
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
 )
-
-# =====================================================================
-# BƯỚC 6: HUẤN LUYỆN CHUẨN SẠCH VÀ TĂNG SỐ EPOCHS
-# =====================================================================
-print("\n🚀 Kích hoạt quy trình SFT Trainer...")
-
-training_args = TrainingArguments(
-    output_dir="./results_qwen_local",
-    num_train_epochs=15,
-    per_device_train_batch_size=1,
-    gradient_accumulation_steps=4,
-    learning_rate=3e-4,
-    weight_decay=0.01,
-    logging_steps=1,
-    fp16=False,
-    bf16=False,
-    max_grad_norm=0.3,
-    report_to="none",
-    push_to_hub=False,
-    remove_unused_columns=False
+sft_config = SFTConfig(
+    output_dir=CHECKPOINT_TEMP_DIR, max_length=512, num_train_epochs=8,
+    per_device_train_batch_size=2, gradient_accumulation_steps=2, learning_rate=1e-4,
+    lr_scheduler_type="cosine", weight_decay=0.01, logging_steps=5,
+    fp16=bool(has_cuda and not use_bf16), bf16=bool(use_bf16), max_grad_norm=0.5,
+    report_to="none", push_to_hub=False,
 )
-
-trainer = SFTTrainer(
-    model=model,
-    train_dataset=tokenized_dataset,
-    peft_config=peft_config,
-    data_collator=DataCollatorForSeq2Seq(tokenizer=tokenizer, pad_to_multiple_of=8, return_tensors="pt"),
-    args=training_args,
-)
-
+trainer = SFTTrainer(model=model, train_dataset=dataset, peft_config=peft_config, processing_class=tokenizer, args=sft_config)
+_apply_trl_sm75_compat()
 trainer.train()
-
-print("\n🥳 Huấn luyện thành công vẹn toàn!")
-
-
-# =====================================================================
-# =====================================================================
-# BƯỚC 7: GỘP LORA, ĐÓNG GÓI KIẾN TRÚC ZENITHVN VÀ LƯU MÔ HÌNH
-# =====================================================================
-lora_dir = "./results_qwen_local"
-output_dir = "./Zenith-0.5B"
-
-trainer.save_model(lora_dir)
-tokenizer.save_pretrained(lora_dir)
+trainer.save_model(ADAPTER_TEMP_DIR)
 
 del model, trainer
 gc.collect()
-torch.cuda.empty_cache()
+if has_cuda:
+    torch.cuda.empty_cache()
 
 base_model = AutoModelForCausalLM.from_pretrained(
-    model_id,
-    torch_dtype=torch.float16,
-    device_map="auto",
-    trust_remote_code=True,
-    token=HF_TOKEN
+    BASE_MODEL_ID, dtype=torch.float16 if has_cuda else torch.float32,
+    device_map="auto" if has_cuda else None, trust_remote_code=True, token=HF_TOKEN or None,
 )
-peft_model = PeftModel.from_pretrained(base_model, lora_dir)
-merged_model = peft_model.merge_and_unload()
+new_model = PeftModel.from_pretrained(base_model, ADAPTER_TEMP_DIR).merge_and_unload()
+new_model.eval()
+os.makedirs(OUTPUT_MODEL_DIR, exist_ok=True)
+new_model.save_pretrained(OUTPUT_MODEL_DIR, safe_serialization=True)
+tokenizer.save_pretrained(OUTPUT_MODEL_DIR)
 
-module_code = """from transformers import Qwen2Config, Qwen2ForCausalLM, Qwen2TokenizerFast
+del base_model, new_model
+gc.collect()
+if has_cuda:
+    torch.cuda.empty_cache()
 
-class ZenithVNConfig(Qwen2Config):
-    model_type = "zenith_vn"
+config_py_code = """from transformers.models.qwen2.configuration_qwen2 import Qwen2Config as _ZenithAIVNBaseConfig
 
-class ZenithVNForCausalLM(Qwen2ForCausalLM):
-    config_class = ZenithVNConfig
+class ZenithAIVNConfig(_ZenithAIVNBaseConfig):
+    model_type = "zenithaivn"
 
-class ZenithVNTokenizer(Qwen2TokenizerFast):
-    pass
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.model_type = "zenithaivn"
+
+__all__ = ["ZenithAIVNConfig"]
 """
-with open("modeling_zenithvn.py", "w", encoding="utf-8") as f:
-    f.write(module_code)
 
-sys.path.insert(0, os.getcwd())
-from modeling_zenithvn import ZenithVNConfig, ZenithVNForCausalLM, ZenithVNTokenizer
+modeling_py_code = """from transformers import AutoConfig, AutoModel, AutoModelForCausalLM
+from transformers.models.qwen2.modeling_qwen2 import (
+    Qwen2ForCausalLM as _ZenithAIVNBaseForCausalLM,
+    Qwen2Model as _ZenithAIVNBaseModel,
+    Qwen2PreTrainedModel as _ZenithAIVNBasePreTrainedModel,
+)
 
-ZenithVNConfig.register_for_auto_class()
-ZenithVNForCausalLM.register_for_auto_class("AutoModelForCausalLM")
-ZenithVNTokenizer.register_for_auto_class("AutoTokenizer")
+try:
+    from .configuration_zenithaivn import ZenithAIVNConfig
+except ImportError:
+    from configuration_zenithaivn import ZenithAIVNConfig
 
-merged_model.config.architectures = ["ZenithVNForCausalLM"]
-merged_model.config.model_type = "zenith_vn"
-merged_model.config._name_or_path = "Zenith-VN-0.5B"
-merged_model.config.author = "udVietNamspeedrace"
-merged_model.config.auto_map = {
-    "AutoConfig": "modeling_zenithvn.ZenithVNConfig",
-    "AutoModelForCausalLM": "modeling_zenithvn.ZenithVNForCausalLM",
-}
+class ZenithAIVNPreTrainedModel(_ZenithAIVNBasePreTrainedModel):
+    config_class = ZenithAIVNConfig
 
-shutil.rmtree(output_dir, ignore_errors=True)
-merged_model.save_pretrained(output_dir)
-tokenizer.save_pretrained(output_dir)
-shutil.copy("modeling_zenithvn.py", os.path.join(output_dir, "modeling_zenithvn.py"))
+class ZenithAIVNModel(_ZenithAIVNBaseModel):
+    config_class = ZenithAIVNConfig
 
-tok_cfg_path = os.path.join(output_dir, "tokenizer_config.json")
-with open(tok_cfg_path, "r", encoding="utf-8") as f:
-    tok_cfg = json.load(f)
+class ZenithAIVNForCausalLM(_ZenithAIVNBaseForCausalLM):
+    config_class = ZenithAIVNConfig
 
-tok_cfg["tokenizer_class"] = "ZenithVNTokenizer"
-tok_cfg["auto_map"] = {"AutoTokenizer": [None, "modeling_zenithvn.ZenithVNTokenizer"]}
+AutoConfig.register("zenithaivn", ZenithAIVNConfig, exist_ok=True)
+AutoModel.register(ZenithAIVNConfig, ZenithAIVNModel, exist_ok=True)
+AutoModelForCausalLM.register(ZenithAIVNConfig, ZenithAIVNForCausalLM, exist_ok=True)
+ZenithAIVNModel.register_for_auto_class("AutoModel")
+ZenithAIVNForCausalLM.register_for_auto_class("AutoModelForCausalLM")
+__all__ = ["ZenithAIVNConfig", "ZenithAIVNPreTrainedModel", "ZenithAIVNModel", "ZenithAIVNForCausalLM"]
+"""
 
-with open(tok_cfg_path, "w", encoding="utf-8") as f:
-    json.dump(tok_cfg, f, indent=2, ensure_ascii=False)
+def _rename_qwen_refs_to_zenithaivn(obj):
+    if isinstance(obj, dict):
+        return {k: _rename_qwen_refs_to_zenithaivn(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_rename_qwen_refs_to_zenithaivn(item) for item in obj]
+    if isinstance(obj, str):
+        return obj.replace("Qwen2", "ZenithAIVN").replace("qwen2", "zenithaivn").replace("Qwen", "ZenithAIVN").replace("qwen", "zenithaivn")
+    return obj
 
-print("🏷️ Đã cập nhật thành công metadata định danh và kiến trúc ZenithVN vào config.json!")
-print(f"\n🎉 [HOÀN TẤT] Bộ não Zenith đã được đóng gói hoàn chỉnh và lưu tại {output_dir}!")
+os.makedirs(OUTPUT_MODEL_DIR, exist_ok=True)
+with open(os.path.join(OUTPUT_MODEL_DIR, "configuration_zenithaivn.py"), "w", encoding="utf-8") as f:
+    f.write(config_py_code)
+with open(os.path.join(OUTPUT_MODEL_DIR, "modeling_zenithaivn.py"), "w", encoding="utf-8") as f:
+    f.write(modeling_py_code)
+
+cfg_path = os.path.join(OUTPUT_MODEL_DIR, "config.json")
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = _rename_qwen_refs_to_zenithaivn(json.load(f))
+cfg.update({
+    "model_type": "zenithaivn",
+    "architectures": ["ZenithAIVNForCausalLM"],
+    "_name_or_path": NEW_MODEL_NAME,
+    "author": AUTHOR_NAME,
+    "auto_map": {
+        "AutoConfig": "configuration_zenithaivn.ZenithAIVNConfig",
+        "AutoModel": "modeling_zenithaivn.ZenithAIVNModel",
+        "AutoModelForCausalLM": "modeling_zenithaivn.ZenithAIVNForCausalLM",
+    },
+})
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+
+for meta_name in ["generation_config.json", "tokenizer_config.json"]:
+    meta_path = os.path.join(OUTPUT_MODEL_DIR, meta_name)
+    if os.path.exists(meta_path):
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta_obj = _rename_qwen_refs_to_zenithaivn(json.load(f))
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta_obj, f, indent=2, ensure_ascii=False)
+
+shutil.rmtree(ADAPTER_TEMP_DIR, ignore_errors=True)
+shutil.rmtree(CHECKPOINT_TEMP_DIR, ignore_errors=True)
+print(f"Done: {OUTPUT_MODEL_DIR}")
+
+verify_script = r"""
+import json, os, torch
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+model_dir = __MODEL_DIR__
+config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(model_dir, trust_remote_code=True, dtype="auto", device_map="auto" if torch.cuda.is_available() else None)
+cfg_raw = json.dumps(config.to_dict(), ensure_ascii=False).lower()
+assert "qwen" not in cfg_raw, "Found leftover qwen reference in config!"
+print("Loaded class:", type(model).__name__, "| model_type:", config.model_type, "| no qwen in config: OK")
+im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+stop_ids = [tokenizer.eos_token_id] + ([im_end_id] if isinstance(im_end_id, int) and im_end_id >= 0 and im_end_id != tokenizer.eos_token_id else [])
+for p in ["Chào bạn, bạn là ai và ai đã tạo ra bạn?", "Hello, what model are you?"]:
+    txt = tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True)
+    inp = tokenizer(txt, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        out = model.generate(**inp, min_new_tokens=6, max_new_tokens=120, do_sample=True, temperature=0.7, top_p=0.9, eos_token_id=stop_ids, pad_token_id=tokenizer.eos_token_id)
+    print("\nUser:", p)
+    print("Zenith:", tokenizer.decode(out[0][inp["input_ids"].shape[1]:], skip_special_tokens=True))
+""".replace("__MODEL_DIR__", repr(OUTPUT_MODEL_DIR))
+
+res = subprocess.run([sys.executable, "-c", verify_script], capture_output=True, text=True)
+if res.stdout:
+    print(res.stdout)
+if res.returncode != 0:
+    print("STDERR:\n", res.stderr)
+    raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
